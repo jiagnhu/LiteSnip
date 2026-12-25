@@ -104,12 +104,14 @@ enum WorkerMode {
 @MainActor
 final class WorkerDelegate: NSObject, NSApplicationDelegate {
     private let mode: WorkerMode
+    private let captureTask: Task<CapturedFrame, Error>?
     private var daemonPid: pid_t?
     private var activeOverlay: CaptureOverlayWindow?
     private var pinWindow: PinWindow?
 
-    init(mode: WorkerMode) {
+    init(mode: WorkerMode, captureTask: Task<CapturedFrame, Error>?) {
         self.mode = mode
+        self.captureTask = captureTask
         if case let .capture(pid) = mode {
             self.daemonPid = pid
         }
@@ -129,9 +131,9 @@ final class WorkerDelegate: NSObject, NSApplicationDelegate {
 
     private func runCapture() {
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, let captureTask = self.captureTask else { return }
             do {
-                let captured = try await ScreenCaptureService.captureActiveScreen()
+                let captured = try ScreenCaptureService.resolveDisplay(for: try await captureTask.value)
                 let overlay = CaptureOverlayWindow(
                     captured: captured,
                     settingsMenuProvider: { [weak self] in
@@ -323,9 +325,14 @@ final class WorkerDelegate: NSObject, NSApplicationDelegate {
 
 MainActor.assumeIsolated {
     let mode = WorkerMode.parse(CommandLine.arguments)
+    // Capture in parallel with AppKit startup instead of after it.
+    var captureTask: Task<CapturedFrame, Error>?
+    if case .capture = mode {
+        captureTask = ScreenCaptureService.beginCapture()
+    }
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let delegate = WorkerDelegate(mode: mode)
+    let delegate = WorkerDelegate(mode: mode, captureTask: captureTask)
     app.delegate = delegate
     app.run()
 }

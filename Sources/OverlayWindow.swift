@@ -38,6 +38,8 @@ final class CaptureOverlayWindow: NSWindow {
         acceptsMouseMovedEvents = true
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         isReleasedWhenClosed = false
+        // Skip AppKit's ~200 ms zoom-in so the frozen frame appears instantly.
+        animationBehavior = .none
 
         contentView = overlayView
         setFrame(captured.screen.frame, display: true)
@@ -73,11 +75,44 @@ private enum DragMode {
     case drawing
 }
 
+/// Click-through view hosting a GPU-composited layer.
+@MainActor
+private final class LayerHostView: NSView {
+    init(frame: NSRect, hosting hosted: CALayer) {
+        super.init(frame: frame)
+        layer = hosted
+        wantsLayer = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Click-through transparent view for the vector content above the screenshot (annotations, border, badge, hint).
+@MainActor
+private final class ForegroundView: NSView {
+    var onDraw: ((CGContext) -> Void)?
+
+    override var isOpaque: Bool { false }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        onDraw?(ctx)
+    }
+}
+
 @MainActor
 private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     private let captured: CapturedDisplay
     private let settingsMenuProvider: () -> NSMenu
     private let onFinish: (CaptureActionResult) -> Void
+
+    private let dimLayer = CAShapeLayer()
+    private let foregroundView: ForegroundView
 
     private var selectionRect: CGRect?
     private var dragMode: DragMode = .none
@@ -119,8 +154,28 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         self.captured = captured
         self.settingsMenuProvider = settingsMenuProvider
         self.onFinish = onFinish
-        super.init(frame: NSRect(origin: .zero, size: captured.screen.frame.size))
+        let frame = NSRect(origin: .zero, size: captured.screen.frame.size)
+        self.foregroundView = ForegroundView(frame: frame)
+        super.init(frame: frame)
         wantsLayer = true
+
+        // The screenshot and dim mask are composited by the GPU. Rasterising them on the CPU in
+        // draw(_:) costs hundreds of milliseconds per full-screen frame.
+        let imageLayer = CALayer()
+        imageLayer.contents = captured.cgImage
+        imageLayer.contentsScale = captured.scale
+        imageLayer.contentsGravity = .resize
+        imageLayer.isOpaque = true
+
+        dimLayer.fillColor = NSColor.black.withAlphaComponent(0.42).cgColor
+        dimLayer.fillRule = .evenOdd
+        dimLayer.contentsScale = captured.scale
+
+        addSubview(LayerHostView(frame: frame, hosting: imageLayer))
+        addSubview(LayerHostView(frame: frame, hosting: dimLayer))
+        addSubview(foregroundView)
+        foregroundView.onDraw = { [weak self] ctx in self?.drawForeground(in: ctx) }
+        refresh()
     }
 
     required init?(coder: NSCoder) {
@@ -132,28 +187,24 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
 
     // MARK: - Drawing
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-
-        // 1. Draw full frozen Retina screenshot
-        ctx.interpolationQuality = .high
-        ctx.draw(captured.cgImage, in: bounds)
-
-        // 2. Dim mask outside selection
-        ctx.saveGState()
-        ctx.setFillColor(NSColor.black.withAlphaComponent(0.42).cgColor)
+    /// Updates the dim mask and schedules a redraw of the vector content.
+    private func refresh() {
+        let path = CGMutablePath()
+        path.addRect(bounds)
         if let sel = selectionRect?.standardized, sel.width > 0.5, sel.height > 0.5 {
-            let path = CGMutablePath()
-            path.addRect(bounds)
             path.addRect(sel)
-            ctx.addPath(path)
-            ctx.fillPath(using: .evenOdd)
-        } else {
-            ctx.fill(bounds)
         }
-        ctx.restoreGState()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dimLayer.path = path
+        CATransaction.commit()
+        foregroundView.needsDisplay = true
+    }
 
-        // 3. Draw committed & draft annotations clipped inside selection
+    private func drawForeground(in ctx: CGContext) {
+        ctx.interpolationQuality = .high
+
+        // 1. Draw committed & draft annotations clipped inside selection
         if let sel = selectionRect?.standardized, sel.width > 1, sel.height > 1 {
             ctx.saveGState()
             ctx.clip(to: sel)
@@ -165,7 +216,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             }
             ctx.restoreGState()
 
-            // 4. Selection border & handles
+            // 2. Selection border & handles
             ctx.saveGState()
             ctx.setStrokeColor(NSColor(calibratedRed: 0.10, green: 0.62, blue: 1.0, alpha: 1.0).cgColor)
             ctx.setLineWidth(1.5)
@@ -183,7 +234,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             }
             ctx.restoreGState()
 
-            // 5. Pixel size badge above selection
+            // 3. Pixel size badge above selection
             drawSizeBadge(for: sel, in: ctx)
         } else {
             drawInitialHint(in: ctx)
@@ -316,7 +367,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             hideToolbars()
             selectionRect = CGRect(origin: pt, size: .zero)
             dragMode = .creatingSelection(anchor: pt)
-            needsDisplay = true
+            refresh()
             return
         }
 
@@ -336,7 +387,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             draftStart = pt
             draftPoints = [pt]
             updateActiveDraft(to: pt)
-            needsDisplay = true
+            refresh()
             return
         }
 
@@ -358,7 +409,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             hideToolbars()
             selectionRect = CGRect(origin: pt, size: .zero)
             dragMode = .creatingSelection(anchor: pt)
-            needsDisplay = true
+            refresh()
         }
     }
 
@@ -380,7 +431,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                 width: abs(pt.x - anchor.x),
                 height: abs(pt.y - anchor.y)
             )
-            needsDisplay = true
+            refresh()
 
         case let .movingSelection(startPoint, originalRect):
             let dx = pt.x - startPoint.x
@@ -388,7 +439,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             let newX = min(max(originalRect.minX + dx, 0), bounds.width - originalRect.width)
             let newY = min(max(originalRect.minY + dy, 0), bounds.height - originalRect.height)
             selectionRect = CGRect(x: newX, y: newY, width: originalRect.width, height: originalRect.height)
-            needsDisplay = true
+            refresh()
 
         case let .resizing(handle, startPoint, orig):
             let dx = pt.x - startPoint.x
@@ -416,7 +467,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                 height: max(8, abs(maxY - minY))
             ).intersection(bounds)
             selectionRect = rect
-            needsDisplay = true
+            refresh()
 
         case .drawing:
             let clamped: CGPoint
@@ -434,7 +485,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
                 }
             }
             updateActiveDraft(to: clamped)
-            needsDisplay = true
+            refresh()
         }
     }
 
@@ -462,7 +513,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
             break
         }
         dragMode = .none
-        needsDisplay = true
+        refresh()
     }
 
     override func keyDown(with event: NSEvent) {
@@ -566,7 +617,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         if !text.isEmpty {
             annotations.append(.text(origin: activeTextOrigin, content: text, color: currentColor, fontSize: currentStroke.fontSize))
             updateToolbarVisualState()
-            needsDisplay = true
+            refresh()
         }
     }
 
@@ -857,7 +908,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         if let sel = selectionRect?.standardized {
             layoutToolbars(for: sel)
         }
-        needsDisplay = true
+        refresh()
     }
 
     @objc private func strokeClicked(_ sender: NSButton) {
@@ -879,7 +930,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         guard !annotations.isEmpty else { return }
         annotations.removeLast()
         updateToolbarVisualState()
-        needsDisplay = true
+        refresh()
     }
 
     @objc private func ocrClicked() {

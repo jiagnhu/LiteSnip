@@ -118,10 +118,26 @@ static void trigger_capture(void) {
     char daemonPidArg[32];
     snprintf(daemonPidArg, sizeof(daemonPidArg), "%d", (int)getpid());
     char *argv[] = { g_captureExecPath, "--daemon-pid", daemonPidArg, NULL };
+
+    // Ignored signals are inherited across spawn; restore the defaults so that the
+    // SIGTERM sent above can actually dismiss the worker.
+    sigset_t defaults;
+    sigemptyset(&defaults);
+    sigaddset(&defaults, SIGTERM);
+    sigaddset(&defaults, SIGINT);
+    sigaddset(&defaults, SIGCHLD);
+    sigaddset(&defaults, SIGUSR1);
+    sigaddset(&defaults, SIGUSR2);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setsigdefault(&attr, &defaults);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF);
+
     pid_t pid = -1;
-    if (posix_spawn(&pid, g_captureExecPath, NULL, NULL, argv, environ) == 0) {
+    if (posix_spawn(&pid, g_captureExecPath, NULL, &attr, argv, environ) == 0) {
         g_capturePid = pid;
     }
+    posix_spawnattr_destroy(&attr);
 }
 
 static OSStatus hotkey_handler(EventHandlerCallRef next, EventRef event, void *userData) {

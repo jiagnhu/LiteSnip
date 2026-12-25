@@ -3,6 +3,12 @@ import CoreGraphics
 import ScreenCaptureKit
 import Vision
 
+/// Raw capture result, produced off the main thread before AppKit is ready.
+struct CapturedFrame: @unchecked Sendable {
+    let displayID: CGDirectDisplayID
+    let cgImage: CGImage
+}
+
 struct CapturedDisplay {
     let screen: NSScreen
     let cgImage: CGImage
@@ -48,15 +54,27 @@ enum ScreenCaptureService {
             ?? NSScreen.screens[0]
     }
 
-    @MainActor
-    static func captureActiveScreen() async throws -> CapturedDisplay {
-        let screen = activeScreen()
-        guard let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else {
-            throw ScreenCaptureError.displayNotFound
+    private static func displayUnderCursor() -> CGDirectDisplayID {
+        let fallback = CGMainDisplayID()
+        guard let location = CGEvent(source: nil)?.location else { return fallback }
+        var displayID = fallback
+        var count: UInt32 = 0
+        guard CGGetDisplaysWithPoint(location, 1, &displayID, &count) == .success, count > 0 else {
+            return fallback
         }
-        let targetDisplayID = CGDirectDisplayID(screenNumber.uint32Value)
-        let scale = screen.backingScaleFactor
+        return displayID
+    }
 
+    /// Starts capturing immediately. Uses no AppKit API, so it can run while NSApplication is still launching.
+    static func beginCapture() -> Task<CapturedFrame, Error> {
+        // Resolved synchronously: pins the display at hotkey time and sets up the WindowServer connection.
+        let displayID = displayUnderCursor()
+        return Task.detached(priority: .userInitiated) {
+            try await captureFrame(displayID: displayID)
+        }
+    }
+
+    private static func captureFrame(displayID: CGDirectDisplayID) async throws -> CapturedFrame {
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -67,28 +85,38 @@ enum ScreenCaptureService {
             throw ScreenCaptureError.captureFailed(error.localizedDescription)
         }
 
-        guard let scDisplay = content.displays.first(where: { $0.displayID == targetDisplayID }) ?? content.displays.first else {
+        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
             throw ScreenCaptureError.displayNotFound
         }
 
-        // Exclude our own app windows (e.g. toast HUD) so the frozen frame is completely clean.
-        let ownPID = ProcessInfo.processInfo.processIdentifier
-        let excludedApps = content.applications.filter { $0.processID == ownPID }
-        let filter = SCContentFilter(display: scDisplay, excludingApplications: excludedApps, exceptingWindows: [])
+        // This process has no windows yet, so there is nothing of ours to exclude.
+        let filter = SCContentFilter(display: scDisplay, excludingWindows: [])
+        let scale = CGFloat(filter.pointPixelScale)
 
         let config = SCStreamConfiguration()
-        config.width = Int(round(screen.frame.width * scale))
-        config.height = Int(round(screen.frame.height * scale))
+        config.width = Int(round(filter.contentRect.width * scale))
+        config.height = Int(round(filter.contentRect.height * scale))
         config.scalesToFit = false
         config.showsCursor = false
         config.captureResolution = .best
 
         do {
             let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-            return CapturedDisplay(screen: screen, cgImage: image, scale: scale)
+            return CapturedFrame(displayID: scDisplay.displayID, cgImage: image)
         } catch {
             throw ScreenCaptureError.captureFailed(error.localizedDescription)
         }
+    }
+
+    @MainActor
+    static func resolveDisplay(for frame: CapturedFrame) throws -> CapturedDisplay {
+        let key = NSDeviceDescriptionKey("NSScreenNumber")
+        guard let screen = NSScreen.screens.first(where: {
+            ($0.deviceDescription[key] as? NSNumber)?.uint32Value == frame.displayID
+        }) else {
+            throw ScreenCaptureError.displayNotFound
+        }
+        return CapturedDisplay(screen: screen, cgImage: frame.cgImage, scale: screen.backingScaleFactor)
     }
 
     static func recognizeText(in cgImage: CGImage) async -> String {
