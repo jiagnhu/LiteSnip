@@ -147,6 +147,8 @@ cat > "$LAUNCH_AGENT" <<PLIST
     <true/>
     <key>KeepAlive</key>
     <false/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
 </dict>
 </plist>
 PLIST

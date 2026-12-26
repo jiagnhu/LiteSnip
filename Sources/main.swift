@@ -69,7 +69,10 @@ enum LaunchAgentHelper {
                 "Label": label,
                 "ProgramArguments": [daemonPath],
                 "RunAtLoad": true,
-                "KeepAlive": false
+                "KeepAlive": false,
+                // Without this launchd throttles the daemon and the capture worker it spawns,
+                // making the overlay several times slower to appear on a busy machine.
+                "ProcessType": "Interactive"
             ]
             if let data = try? PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0) {
                 try? data.write(to: plistURL)

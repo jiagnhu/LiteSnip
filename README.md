@@ -15,7 +15,7 @@
 ## 安装方式
 
 ### 方式一：直接下载预编译安装包（推荐，macOS 14+ Apple Silicon）
-1. 前往 [Releases](https://github.com/jiagnhu/LiteSnip/releases/latest) 下载 `LiteSnip-v1.0.1-macos-arm64.zip` 并解压，将 `LiteSnip.app` 拖入 `/Applications`。
+1. 前往 [Releases](https://github.com/jiagnhu/LiteSnip/releases/latest) 下载 `LiteSnip-v1.0.2-macos-arm64.zip` 并解压，将 `LiteSnip.app` 拖入 `/Applications`。
 2. 因应用为本地自签名（未经过 Apple 付费公证），首次打开若提示“无法验证开发者”，在终端执行一次解除隔离属性即可：
    ```bash
    xattr -cr /Applications/LiteSnip.app
