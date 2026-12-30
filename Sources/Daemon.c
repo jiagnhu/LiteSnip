@@ -152,6 +152,56 @@ static OSStatus hotkey_handler(EventHandlerCallRef next, EventRef event, void *u
     return noErr;
 }
 
+// Opening the app while the daemon is already running makes LaunchServices send it a "reopen"
+// Apple event. Without a receiver macOS reports that LiteSnip "is not open anymore".
+static OSErr reopen_handler(const AppleEvent *event, AppleEvent *reply, SRefCon refCon) {
+    (void)event;
+    (void)reply;
+    (void)refCon;
+    // Defer so the reply goes out before the worker is spawned.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        trigger_capture();
+    });
+    return noErr;
+}
+
+static OSErr open_handler(const AppleEvent *event, AppleEvent *reply, SRefCon refCon) {
+    (void)event;
+    (void)reply;
+    (void)refCon;
+    return noErr;
+}
+
+static OSErr quit_handler(const AppleEvent *event, AppleEvent *reply, SRefCon refCon) {
+    (void)event;
+    (void)reply;
+    (void)refCon;
+    kill(getpid(), SIGTERM); // Handled by the SIGTERM source, which unregisters the hotkey.
+    return noErr;
+}
+
+static OSStatus apple_event_dispatcher(EventHandlerCallRef next, EventRef event, void *userData) {
+    (void)next;
+    (void)userData;
+    AEProcessEvent(event);
+    return noErr;
+}
+
+static void install_apple_event_handlers(void) {
+    AEInstallEventHandler(kCoreEventClass, kAEOpenApplication, NewAEEventHandlerUPP(open_handler), 0, false);
+    AEInstallEventHandler(kCoreEventClass, kAEReopenApplication, NewAEEventHandlerUPP(reopen_handler), 0, false);
+    AEInstallEventHandler(kCoreEventClass, kAEQuitApplication, NewAEEventHandlerUPP(quit_handler), 0, false);
+    EventTypeSpec spec = { kEventClassAppleEvent, kEventAppleEvent };
+    InstallEventHandler(GetApplicationEventTarget(), &apple_event_dispatcher, 1, &spec, NULL, NULL);
+
+    // Called for its side effect: it registers this process with LaunchServices. The Apple event
+    // port must be created after that, or it is not associated with the app and events never
+    // arrive. The result is ignored: it is an error when already a UI element (LSUIElement).
+    ProcessSerialNumber psn = { 0, kCurrentProcess };
+    (void)TransformProcessType(&psn, kProcessTransformToUIElementApplication);
+    (void)AEGetRegisteredMachPort();
+}
+
 static bool acquire_single_instance_or_signal_existing(void) {
     char lockPath[PATH_MAX];
     get_lock_path(lockPath, sizeof(lockPath));
@@ -232,6 +282,7 @@ int main(void) {
     EventTypeSpec spec = { kEventClassKeyboard, kEventHotKeyPressed };
     InstallEventHandler(GetApplicationEventTarget(), &hotkey_handler, 1, &spec, NULL, NULL);
     register_configured_hotkey();
+    install_apple_event_handlers();
 
     EventRef event = NULL;
     while (ReceiveNextEvent(0, NULL, kEventDurationForever, true, &event) == noErr) {

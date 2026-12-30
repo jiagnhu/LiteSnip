@@ -105,6 +105,57 @@ private final class ForegroundView: NSView {
     }
 }
 
+/// Toolbar button that reports hover immediately. System tooltips are delayed and their window
+/// sits below the screen-saver-level overlay, so they are not usable here.
+@MainActor
+private final class HoverButton: NSButton {
+    var onHover: ((HoverButton, Bool) -> Void)?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self
+        ))
+    }
+
+    override func mouseEntered(with event: NSEvent) { onHover?(self, true) }
+    override func mouseExited(with event: NSEvent) { onHover?(self, false) }
+}
+
+/// Click-through text bubble shown next to the hovered toolbar button.
+@MainActor
+private final class HintBubble: NSView {
+    private let label = NSTextField(labelWithString: "")
+
+    init() {
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor(calibratedWhite: 0.05, alpha: 0.95).cgColor
+        layer?.cornerRadius = 6
+        layer?.borderWidth = 0.75
+        layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        label.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
+        label.textColor = .white
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    func setText(_ text: String) {
+        label.stringValue = text
+        label.sizeToFit()
+        label.setFrameOrigin(NSPoint(x: 9, y: 5))
+        setFrameSize(NSSize(width: ceil(label.frame.width) + 18, height: ceil(label.frame.height) + 10))
+    }
+}
+
 @MainActor
 private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     private let captured: CapturedDisplay
@@ -136,6 +187,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     private var colorButtons: [(NSColor, NSButton)] = []
     private var strokeButtons: [StrokeWidthPreset: NSButton] = [:]
     private var undoButton: NSButton?
+    private lazy var hintBubble = HintBubble()
 
     private let paletteColors: [NSColor] = [
         NSColor(calibratedRed: 1.00, green: 0.23, blue: 0.19, alpha: 1.0), // Red
@@ -667,8 +719,8 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         let tools: [(DrawTool, String, String)] = [
             (.rect, "rectangle", "矩形"),
             (.arrow, "arrow.up.right", "箭头"),
-            (.pen, "pencil.tip", "画笔"),
-            (.mosaic, "squareshape.split.2x2", "马赛克打码"),
+            (.pen, "pencil.and.scribble", "画笔"),
+            (.mosaic, "checkerboard.rectangle", "马赛克（涂抹打码）"),
             (.text, "textformat", "文字标注")
         ]
 
@@ -787,10 +839,17 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func makeIconButton(symbol: String, tooltip: String, tint: NSColor) -> NSButton {
-        let btn = NSButton(frame: .zero)
+        let btn = HoverButton(frame: .zero)
         btn.isBordered = false
         btn.bezelStyle = .regularSquare
-        btn.toolTip = tooltip
+        btn.setAccessibilityLabel(tooltip)
+        btn.onHover = { [weak self] button, inside in
+            if inside {
+                self?.showHint(tooltip, for: button)
+            } else {
+                self?.hintBubble.removeFromSuperview()
+            }
+        }
         btn.wantsLayer = true
         btn.layer?.cornerRadius = 6
         if let img = NSImage(systemSymbolName: symbol, accessibilityDescription: tooltip) {
@@ -820,7 +879,30 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
         return sep
     }
 
+    private func showHint(_ text: String, for button: NSView) {
+        hintBubble.setText(text)
+        let size = hintBubble.frame.size
+        let gap: CGFloat = 6
+        let margin: CGFloat = 8
+        let x = button.convert(button.bounds, to: self).midX - size.width * 0.5
+
+        // Sit on the side of the toolbar that the style subbar does not occupy.
+        let above = mainToolbar.frame.maxY + gap
+        let below = mainToolbar.frame.minY - gap - size.height
+        let subbarAbove = !styleSubbar.isHidden && styleSubbar.frame.minY > mainToolbar.frame.minY
+        var y = subbarAbove ? below : above
+        if y + size.height > bounds.height - margin { y = below }
+        if y < margin { y = above }
+
+        hintBubble.setFrameOrigin(NSPoint(
+            x: round(min(max(x, margin), bounds.width - size.width - margin)),
+            y: round(y)
+        ))
+        addSubview(hintBubble) // Re-adding keeps it in front of the lazily created toolbars.
+    }
+
     private func layoutToolbars(for sel: CGRect) {
+        hintBubble.removeFromSuperview()
         mainToolbar.isHidden = false
         mainToolbar.layoutSubtreeIfNeeded()
         let barSize = mainToolbar.fittingSize
@@ -861,6 +943,7 @@ private final class CaptureCanvasView: NSView, NSTextFieldDelegate {
     }
 
     private func hideToolbars() {
+        hintBubble.removeFromSuperview()
         mainToolbar.isHidden = true
         styleSubbar.isHidden = true
     }
